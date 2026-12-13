@@ -12,9 +12,9 @@ claude plugin marketplace update cgraf78-claude-plugins || true
 plugins=$(curl -fsSL \
   "https://raw.githubusercontent.com/cgraf78/claude-plugins/main/.claude-plugin/marketplace.json" |
   jq -r '.plugins[].name') || {
-  echo "error: failed to fetch marketplace.json" >&2
-  exit 1
-}
+    echo "error: failed to fetch marketplace.json" >&2
+    exit 1
+  }
 
 # Install then update each plugin. Running both unconditionally handles all
 # cases: fresh install, re-run at same version, and version bumps.
