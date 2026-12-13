@@ -403,7 +403,7 @@ EOF
         STATUS_TRANSCRIPT_LOG="$transcript_log" \
         STATUS_TAIL_APPEND_FILE="$concurrent_append" STATUS_TAIL_HOOK="$tail_hook" \
         bash "$root/plugins/status-line/scripts/status-line.sh"
-    ))
+    ) )
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
   assert_contains "$plain" "10002 turns"
   [[ -e "$tail_hook" ]] || fail "status line did not use the large-range reader"
