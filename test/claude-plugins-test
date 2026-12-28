@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 set -euo pipefail
 
 # Installer children must keep the fixture PATH that selects its fake Claude.
@@ -61,7 +64,7 @@ check_shell() {
   for file in "${shell_files[@]}"; do
     bash -n "$root/$file"
   done
-  shellcheck -x "${shell_files[@]/#/$root/}"
+  shellcheck -x -P SCRIPTDIR "${shell_files[@]/#/$root/}"
 }
 
 check_manifests() {
