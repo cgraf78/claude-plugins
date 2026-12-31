@@ -112,15 +112,56 @@ _status_transcript_metadata() {
 
 # Read transcript lines and print "turns<TAB>title", going on from $1 and $2. A
 # line of an unknown shape counts for nothing.
+#
+# A turn is a message that a person typed. Claude Code marks these with the origin
+# "human", also those that were typed while it worked, which stand in the
+# transcript as attachments. Its own messages (task notifications, messages of other
+# sessions) have another origin. Three kinds of records have none:
+# - built-in slash commands (some as records of the type "system") and `!`
+#   commands: typed, known by their tag;
+# - summaries, hook texts and the like: marked with isMeta or isCompactSummary, or
+#   known by their first words or by a tag with a hyphen (<local-command-stdout>);
+# - everything that a person typed before Claude Code wrote the origin. So what is
+#   left counts: an old session shows a sensible number and not none.
 _status_transcript_reduce() {
   jq -Rrn --argjson turns "$1" --arg title "$2" '
+    def typed_text:
+      type == "string" and (
+        startswith("<command-name>") or startswith("<command-message>") or
+        startswith("<bash-input>") or
+        ((startswith("Another Claude session sent a message") or
+          startswith("This session is being continued from a previous conversation") or
+          startswith("[Request interrupted by user") or
+          (.[1:2] as $letter | startswith("<") and $letter >= "a" and $letter <= "z" and
+            (.[0:64] | split(">")[0] | split(" ")[0] | contains("-")))) | not));
+    # A list holds text and pictures, or the results of tools.
+    def typed_content:
+      if type == "array" then
+        (map(objects) |
+          (any(.[]; .type == "tool_result") | not) and
+          any(.[]; .type == "image" or (.type == "text" and (.text | typed_text))))
+      else typed_text end;
+    # The input is the record or attachment that holds the marks.
+    def typed($content):
+      if .isMeta == true or .isCompactSummary == true then false
+      else (.origin | if type == "object" then .kind else null end) as $origin |
+        if $origin == null then ($content | typed_content) else $origin == "human" end
+      end;
+    def turn:
+      if .isSidechain == true then false
+      elif .type == "user" then
+        typed(.message | if type == "object" then .content else null end)
+      elif .type == "attachment" then
+        (.attachment | type == "object" and .type == "queued_command" and
+          .commandMode == "prompt" and typed(.prompt))
+      elif .type == "system" then
+        .subtype == "local_command" and
+          (.content | type == "string" and startswith("<command-name>"))
+      else false end;
+
     reduce (inputs | fromjson? | objects) as $entry (
       {turns: $turns, title: $title};
-      (($entry.message | objects | .content) // null) as $content |
-      if ($entry.type == "user" and
-          ($content | type) == "string" and
-          ($content | startswith("<local-command") | not) and
-          ($content | startswith("<command-name>") | not)) then
+      if $entry | turn then
         .turns += 1
       elif $entry.type == "custom-title" and ($entry.customTitle | type) == "string" then
         .title = $entry.customTitle
@@ -151,10 +192,9 @@ _status_transcript_reset() {
   transcript_signature=0:0:0:0
 }
 
-# Load the state of transcript $1 from $2, or from $3, the file of version 1.0.4
-# and before: reading a session of some gigabytes again would take many runs.
+# Load the state of transcript $1 from $2.
 _status_transcript_load() {
-  local transcript="$1" file="$2" old_file="$3" meta="" cached_path="" inode _shown
+  local transcript="$1" file="$2" meta="" cached_path="" inode
 
   _status_transcript_reset
   if [ -r "$file" ]; then
@@ -166,21 +206,6 @@ _status_transcript_load() {
       IFS= read -r transcript_title
       IFS= read -r transcript_signature
     } <"$file"
-  elif [ -r "$old_file" ]; then
-    {
-      IFS= read -r meta
-      IFS= read -r cached_path
-      IFS= read -r _shown
-      IFS= read -r _shown
-      IFS= read -r _shown
-      IFS= read -r transcript_offset
-      IFS= read -r transcript_turns
-      IFS= read -r transcript_title
-      IFS= read -r transcript_signature
-    } <"$old_file"
-    # It began with the device number and ended with the size once more.
-    meta=${meta#*:}
-    meta=${meta%:*}
   fi
   inode=${meta%%:*}
   case "$transcript_offset:$transcript_turns" in
@@ -457,12 +482,12 @@ if [ -n "$transcript" ] && [ -f "$transcript" ] && _status_transcript_metadata "
   transcript_size=${transcript_meta#*:}
   transcript_size=${transcript_size%%:*}
   transcript_file=""
-  transcript_old_file=""
   if _status_cache_prepare && _status_cache_key "transcript:$transcript"; then
-    transcript_file="$status_cache_root/transcript-v2-$REPLY"
-    transcript_old_file="$status_cache_root/transcript-v1-$REPLY"
+    # A new number whenever something else is counted: an older count must not go
+    # on with new rules. v1 and v2 counted messages that nobody typed.
+    transcript_file="$status_cache_root/transcript-v3-$REPLY"
   fi
-  _status_transcript_load "$transcript" "$transcript_file" "$transcript_old_file"
+  _status_transcript_load "$transcript" "$transcript_file"
   if _status_transcript_advance "$transcript" "$transcript_file"; then
     turn_count=$transcript_turns
     session_name=$transcript_title
