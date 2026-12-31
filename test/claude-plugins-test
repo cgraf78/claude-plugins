@@ -493,7 +493,7 @@ EOF
     assert_contains "$plain" "Steady"
     assert_contains "$plain" "\$1.50"
     [[ "$plain" != *turns* ]] || fail "status line showed an incomplete count: $plain"
-    state=$(echo "$case_dir"/cache/claude-status-line/transcript-v2-*)
+    state=$(echo "$case_dir"/cache/claude-status-line/transcript-v3-*)
     offset=$(sed -n 3p "$state")
     [[ "$offset" -gt $((4000000 * runs)) && "$offset" -le $((4194304 * runs)) ]] ||
       fail "run $runs of a big session ended at $offset"
@@ -537,9 +537,9 @@ check_transcript_lines() {
     printf '{"type":"user"'
   } >"$transcript"
   input=$(input_for "$transcript")
-  assert_equal "odd lines" "ci-host | $case_dir | ⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 2 turns" "$(render "$input")"
+  assert_equal "odd lines" "ci-host | $case_dir | ⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 3 turns" "$(render "$input")"
   printf ',"message":{"content":"two"}}\n' >>"$transcript"
-  assert_contains "$(render "$input")" "⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 3 turns"
+  assert_contains "$(render "$input")" "⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 4 turns"
 
   # A title keeps its backslashes, however often it is saved, and brings no
   # control characters to the terminal.
@@ -553,25 +553,24 @@ check_transcript_lines() {
   done
   assert_equal "title" "ci-host | $case_dir | ⚡a\\nb\\c ]0;x   tab | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 3 turns" "$plain"
 
-  # The state of version 1.0.4 goes on. Its count is a made-up one, so that a
-  # new count from the start would show. The device number does not matter.
+  # The saved counts of the versions before 1.1.0 hold messages that nobody typed:
+  # such a session is counted once more from the start.
   new_case older
   transcript="$case_dir/t.jsonl"
   prompt "a prompt that is long enough for a signature of its first and last bytes" >"$transcript"
   input=$(input_for "$transcript")
   render "$input" >/dev/null
-  state=$(echo "$case_dir"/cache/claude-status-line/transcript-v2-*)
+  state=$(echo "$case_dir"/cache/claude-status-line/transcript-v3-*)
   signature=$(sed -n 6p "$state")
   # The device can get another number with a reboot, so only the inode counts.
   assert_equal "identity of a session" "$(find "$transcript" -exec ls -i {} + | awk '{ print $1 }')" "$(sed -n '1s/:.*//p' "$state")"
   number=$(wc -c <"$transcript" | tr -d '[:space:]')
+  printf '%s\n' "$(sed -n 1p "$state")" "$transcript" "$number" 41 Older "$signature" >"${state/-v3-/-v2-}"
   printf '%s\n' "99:$(sed -n 1p "$state"):$number" "$transcript" 41 Older \
-    "99:$(sed -n 2p "$state")" "$number" 41 Older "$signature" >"${state/-v2-/-v1-}"
+    "99:$(sed -n 2p "$state")" "$number" 41 Older "$signature" >"${state/-v3-/-v1-}"
   rm "$state"
-  assert_contains "$(render "$input")" "⚡Older | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 41 turns"
-  prompt more >>"$transcript"
-  assert_contains "$(render "$input")" "42 turns"
-  [[ -e "$state" ]] || fail "status line did not save the older state in its own form"
+  assert_equal "older state" "ci-host | $case_dir | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 1 turns" "$(render "$input")"
+  [[ -e "$state" ]] || fail "status line did not save the new count"
 
   # Rewritten in place while it is read: the count of the old text must not stay.
   new_case rewritten
@@ -594,6 +593,76 @@ EOF
   render "$input" >/dev/null
   [[ ! -e "$case_dir/other" ]] || fail "fixture: the transcript was not rewritten"
   assert_contains "$(render "$input")" "2 turns"
+}
+
+# Every record of $3 on its own, behind one typed message: does it count as a turn?
+check_turn_records() {
+  local expected="$1" what="$2" record input
+  while IFS= read -r record; do
+    { prompt first && printf '%s\n' "$record"; } >"$case_dir/t.jsonl"
+    input=$(input_for "$case_dir/t.jsonl")
+    assert_equal "$what: $record" "$expected turns" "$(render "$input" | sed 's/.*💬 //')"
+  done
+}
+
+check_turns() {
+  new_case turns
+  check_turn_records 2 "typed" <<'EOF'
+{"type":"user","origin":{"kind":"human"},"message":{"content":"a"}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"a"},{"type":"image"}]}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"<command-message>x</command-message>\n<command-name>/x</command-name>"}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"Another Claude session sent a message: what is that?"}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"<task-notification> is what I see"}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"typed while Claude works"}}
+{"type":"user","message":{"content":"<command-name>/model</command-name>"}}
+{"type":"user","message":{"content":"<bash-input>ls</bash-input>"}}
+{"type":"system","subtype":"local_command","isMeta":false,"content":"<command-name>/rename</command-name>"}
+EOF
+  check_turn_records 1 "not typed" <<'EOF'
+{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"<task-notification>done"}}
+{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"done"}}
+{"type":"user","origin":{"kind":"peer"},"isMeta":true,"message":{"content":"from a peer"}}
+{"type":"user","origin":{"kind":"peer"},"message":{"content":"from a peer"}}
+{"type":"user","isMeta":true,"message":{"content":"hook text"}}
+{"type":"user","isMeta":true,"message":{"content":[{"type":"text","text":"the text of a skill"}]}}
+{"type":"user","isCompactSummary":true,"message":{"content":"a summary"}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"x"},{"type":"text","text":"x"}]}}
+{"type":"user","message":{"content":"Another Claude session sent a message:\n<teammate-message>x"}}
+{"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}}
+{"type":"user","message":{"content":"<bash-stdout>x</bash-stdout>"}}
+{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"origin":{"kind":"peer"},"prompt":"x"}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"x"}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"x"}}
+{"type":"attachment","attachment":{"type":"file","commandMode":"prompt","prompt":"x"}}
+{"type":"attachment","attachment":"x"}
+{"type":"system","subtype":"local_command","content":"<local-command-stdout>x"}
+{"type":"system","subtype":"other","content":"<command-name>/x"}
+{"type":"assistant","message":{"content":"x"}}
+EOF
+  # Older versions of Claude Code do not write an origin.
+  check_turn_records 2 "typed, old" <<'EOF'
+{"type":"user","message":{"content":"a"}}
+{"type":"user","origin":"x","message":{"content":"a"}}
+{"type":"user","message":{"content":"<command-message>x</command-message>\n<command-name>/x</command-name>"}}
+{"type":"user","message":{"content":"<div> is broken-down"}}
+{"type":"user","message":{"content":""}}
+{"type":"user","message":{"content":[{"type":"text","text":"a"}]}}
+{"type":"user","message":{"content":[{"type":"text","text":"<ide-file>x</ide-file>"},{"type":"text","text":"a"}]}}
+{"type":"user","message":{"content":[{"type":"image"}]}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"a"}}
+EOF
+  check_turn_records 1 "not typed, old" <<'EOF'
+{"type":"user","isSidechain":true,"message":{"content":"the task of a subagent"}}
+{"type":"user","message":{"content":"<task-notification>\n<task-id>x"}}
+{"type":"user","message":{"content":"<system-reminder>x</system-reminder>"}}
+{"type":"user","message":{"content":"<teammate-message teammate_id=\"x\">y"}}
+{"type":"user","message":{"content":"This session is being continued from a previous conversation that ran out"}}
+{"type":"user","message":{"content":[]}}
+{"type":"user","message":{"content":["a",5]}}
+{"type":"user","message":{"content":[{"type":"text"}]}}
+EOF
 }
 
 # A line is taken out after it was counted, and others follow: the text before the
@@ -784,7 +853,7 @@ check_cache_cleaning() {
   case_keep_git=1
   cache="$case_dir/cache/claude-status-line"
   mkdir -p "$cache"
-  for name in git-v1-1 git-v1-1.tmp.aaaaaa transcript-v2-1.tmp.aaaaaa transcript-v1-1 transcript-v2-1 other; do
+  for name in git-v1-1 git-v1-1.tmp.aaaaaa transcript-v3-1.tmp.aaaaaa transcript-v1-1 transcript-v3-1 other; do
     : >"$cache/$name-old"
     touch -t 202001010000 "$cache/$name-old"
     : >"$cache/$name-new"
@@ -792,12 +861,12 @@ check_cache_cleaning() {
   mkdir "$cache/folder"
   : >"$cache/folder/git-v1-1"
   touch -t 202001010000 "$cache/folder/git-v1-1"
-  touch -t "$(date -d "@$(($(date +%s) - 259200))" +%Y%m%d%H%M 2>/dev/null || date -v-3d +%Y%m%d%H%M)" "$cache/transcript-v2-1-new"
+  touch -t "$(date -d "@$(($(date +%s) - 259200))" +%Y%m%d%H%M 2>/dev/null || date -v-3d +%Y%m%d%H%M)" "$cache/transcript-v3-1-new"
   transcript="$case_dir/t.jsonl"
   prompt one >"$transcript"
   render "$(input_for "$transcript")" >/dev/null
   assert_equal "cache after cleaning" \
-    "git-v1-1-new git-v1-1.tmp.aaaaaa-new other-new other-old transcript-v1-1-new transcript-v2-1-new transcript-v2-1.tmp.aaaaaa-new" \
+    "git-v1-1-new git-v1-1.tmp.aaaaaa-new other-new other-old transcript-v1-1-new transcript-v3-1-new transcript-v3-1.tmp.aaaaaa-new" \
     "$(cd "$cache" && [[ -e folder/git-v1-1 ]] && printf '%s\n' *-old *-new | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 }
 
@@ -809,6 +878,7 @@ if [[ "${1:-}" == --fixture-child ]]; then
   check_transcript_steps
   check_transcript_lines
   check_transcript_race
+  check_turns
   check_session_fields
   check_values
   check_setup_command

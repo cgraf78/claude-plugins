@@ -13,7 +13,7 @@ hostname | ~/path/to/dir (branch +*%) | ⚡my-session | 🤖 sonnet-4.6 | 🧠 4
 - **Model** — short model name, with fast mode indicator (↯fast)
 - **Context** — usage percentage, color-coded green → yellow → orange → red
 - **Cost** — cumulative session cost in USD
-- **Turns** — number of user turns in the conversation. The first time in a very large session it is missing for some updates, until the script has read all of it.
+- **Turns** — number of messages that you typed, with slash commands and `!` commands. Task notifications, messages of other sessions, summaries, hook texts and tool results do not count. Text that another program types into the terminal looks the same as yours and counts. Where an old session does not say who wrote a message, it counts unless its form shows that Claude Code wrote it. The first time in a very large session the number is missing for some updates, until the script has read all of it.
 
 ## Requirements
 
