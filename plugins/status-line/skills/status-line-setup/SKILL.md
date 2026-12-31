@@ -21,7 +21,7 @@ Configure the Claude Code status line to use this plugin.
      ```json
      "statusLine": {
        "type": "command",
-       "command": "bash \"$(jq -r '.plugins[\"status-line@cgraf78-claude-plugins\"] | (map(select(.scope == \"user\"))[0] // .[0]).installPath' ~/.claude/plugins/installed_plugins.json)/scripts/status-line.sh\""
+       "command": "bash \"$(jq -r '.plugins[\"status-line@cgraf78-claude-plugins\"] | (map(select(.scope == \"user\"))[0] // .[0]).installPath // empty' ~/.claude/plugins/installed_plugins.json)/scripts/status-line.sh\""
      }
      ```
    The command resolves `installPath` from `installed_plugins.json` on each render, so it follows the recorded install across plugin updates without reconfiguration. It needs `jq`, which the script already requires. If the plugin entry or `jq` is missing, the command fails and the status line is blank; reinstalling the plugin or `jq` restores it.

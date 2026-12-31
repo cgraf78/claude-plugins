@@ -104,6 +104,7 @@ exit "${FAKE_CLAUDE_STATUS:-0}"
 EOF
   cat >"$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
+[[ "$*" == "-fsSL https://raw.githubusercontent.com/cgraf78/claude-plugins/main/.claude-plugin/marketplace.json" ]] || exit 3
 if [[ "${FAKE_CURL_FAIL:-0}" == 1 ]]; then
   exit 22
 fi
@@ -169,18 +170,9 @@ EOF
 printf '%s\n' "$*" >>"$STATUS_GIT_LOG"
 PATH="$STATUS_REAL_PATH" exec "$STATUS_REAL_GIT" "$@"
 EOF
-  cat >"$status_bin/jq" <<'EOF'
-#!/usr/bin/env bash
-for arg in "$@"; do
-  if [[ "$arg" == "$STATUS_TRANSCRIPT" ]]; then
-    printf 'scan\n' >>"$STATUS_TRANSCRIPT_LOG"
-    break
-  fi
-done
-exec "$STATUS_REAL_JQ" "$@"
-EOF
   cat >"$status_bin/tail" <<'EOF'
 #!/usr/bin/env bash
+[[ "${1:-} ${2:-}" != "-c +1" ]] || printf 'scan\n' >>"$STATUS_TRANSCRIPT_LOG"
 if [[ -n "${STATUS_TAIL_APPEND_FILE:-}" && "${1:-}" == -c && "${2:-}" == +* &&
   ! -e "${STATUS_TAIL_HOOK:-}" ]]; then
   : >"$STATUS_TAIL_HOOK"
@@ -188,10 +180,11 @@ if [[ -n "${STATUS_TAIL_APPEND_FILE:-}" && "${1:-}" == -c && "${2:-}" == +* &&
 fi
 exec "$STATUS_REAL_TAIL" "$@"
 EOF
-  chmod +x "$status_bin/git" "$status_bin/jq" "$status_bin/tail"
+  chmod +x "$status_bin/git" "$status_bin/tail"
   export STATUS_REAL_TAIL="$real_tail"
 
-  local input output plain git_calls transcript_scans
+  # A step reads its range twice: once for the end of the last line, once to count.
+  local input output plain git_calls transcript_scans reads_per_scan=2
   # shellcheck disable=SC2016 # $cwd and $transcript are jq variables.
   input=$("$real_jq" -cn --arg cwd "$work" --arg transcript "$transcript" '{
     workspace: {current_dir: $cwd},
@@ -206,7 +199,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -226,7 +219,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh" >/dev/null
   [[ "$(wc -l <"$git_log" | tr -d '[:space:]')" == "$git_calls" ]] ||
@@ -241,7 +234,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -258,7 +251,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -272,7 +265,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -292,7 +285,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -314,13 +307,13 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
   assert_contains "$plain" "Replaced"
   [[ "$plain" != *"Original"* ]] || fail "status line reused a stale same-inode transcript cache"
-  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + 1))" ]] ||
+  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + reads_per_scan))" ]] ||
     fail "status line did not fully rescan a replaced same-inode transcript"
 
   cat >"$tmp/atomic-replacement.jsonl" <<'EOF'
@@ -336,16 +329,16 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
   assert_contains "$plain" "Atomic replacement"
   assert_contains "$plain" "2 turns"
-  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + 1))" ]] ||
+  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + reads_per_scan))" ]] ||
     fail "status line did not fully rescan a replacement inode"
 
-  transcript_scans=$((transcript_scans + 1))
+  transcript_scans=$((transcript_scans + reads_per_scan))
   printf '%s\n' '{"type":"user","message":{"content":"after truncation"}}' >"$transcript"
   output=$(printf '%s' "$input" |
     HOME="$home" HOSTNAME=ci-host PATH="$status_bin:$PATH" \
@@ -353,16 +346,16 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
   assert_contains "$plain" "1 turns"
   [[ "$plain" != *"Atomic replacement"* ]] || fail "status line reused cache state after truncation"
-  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + 1))" ]] ||
+  [[ "$(wc -l <"$transcript_log" | tr -d '[:space:]')" == "$((transcript_scans + reads_per_scan))" ]] ||
     fail "status line did not fully rescan a truncated transcript"
 
-  transcript_scans=$((transcript_scans + 1))
+  transcript_scans=$((transcript_scans + reads_per_scan))
   awk 'BEGIN {
     for (i = 1; i <= 20000; i++) {
       if (i % 2 == 0)
@@ -377,7 +370,7 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
@@ -402,7 +395,7 @@ EOF
         CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
         STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
         STATUS_REAL_PATH="$real_path" \
-        STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+        STATUS_TRANSCRIPT="$transcript" \
         STATUS_TRANSCRIPT_LOG="$transcript_log" \
         STATUS_TAIL_APPEND_FILE="$concurrent_append" STATUS_TAIL_HOOK="$tail_hook" \
         bash "$root/plugins/status-line/scripts/status-line.sh"
@@ -419,11 +412,393 @@ EOF
       CLAUDE_STATUS_LINE_CACHE_TTL_SECONDS=60 \
       STATUS_GIT_LOG="$git_log" STATUS_REAL_GIT="$real_git" \
       STATUS_REAL_PATH="$real_path" \
-      STATUS_REAL_JQ="$real_jq" STATUS_TRANSCRIPT="$transcript" \
+      STATUS_TRANSCRIPT="$transcript" \
       STATUS_TRANSCRIPT_LOG="$transcript_log" \
       bash "$root/plugins/status-line/scripts/status-line.sh")
   plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
   assert_contains "$plain" "10003 turns"
+}
+
+assert_equal() {
+  [[ "$2" == "$3" ]] || fail "$1: expected '$2', got '$3'"
+}
+
+# Render one line for the JSON in $1, without colours. Everything that a case
+# needs apart from that comes from its own folder in $case_dir.
+# The caller's SECONDS must not count. The suite itself can run inside a repository, which Git must not find.
+render() {
+  [[ -n "$case_keep_git" ]] || rm -f "$case_dir"/cache/claude-status-line/git-v1-*
+  printf '%s' "$1" |
+    HOME="$case_dir/home" HOSTNAME=ci-host XDG_CACHE_HOME="$case_dir/cache" \
+      GIT_CEILING_DIRECTORIES="$tmp" \
+      PATH="$case_dir/bin:$PATH" SECONDS=-100 \
+      bash "$root/plugins/status-line/scripts/status-line.sh" |
+    sed $'s/\033\\[[0-9;]*m//g'
+}
+
+new_case() {
+  case_dir="$tmp/case-$1"
+  case_keep_git=""
+  mkdir -p "$case_dir/home/.claude" "$case_dir/bin"
+}
+
+# Print input with a transcript, and what $2, a jq filter, changes in it.
+input_for() {
+  # shellcheck disable=SC2016 # $transcript and $cwd are jq variables.
+  jq -cn --arg transcript "$1" --arg cwd "$case_dir" '{
+    workspace: {current_dir: $cwd}, model: {id: "claude-opus-5"},
+    context_window: {used_percentage: 42}, cost: {total_cost_usd: 1.5},
+    transcript_path: $transcript
+  } | '"${2:-.}"
+}
+
+prompt() {
+  printf '{"type":"user","message":{"content":"%s"}}\n' "$1"
+}
+
+# Print a prompt of exactly $1 bytes, with its newline.
+long_prompt() {
+  printf '{"type":"user","message":{"content":"'
+  head -c "$(($1 - 41))" /dev/zero | tr '\0' x
+  printf '"}}\n'
+}
+
+title() {
+  printf '{"type":"custom-title","customTitle":"%s"}\n' "$1"
+}
+
+check_transcript_steps() {
+  local transcript input plain state offset runs number
+
+  # A run stops after a second. Here every count takes that long, so a session of
+  # three steps needs three runs, and none of them may be without its line.
+  new_case steps
+  transcript="$case_dir/t.jsonl"
+  awk 'BEGIN {
+    for (i = 0; i < 9216; i++) {
+      print "{\"type\":\"user\",\"message\":{\"content\":\"p\"}}"
+      printf "{\"type\":\"assistant\",\"message\":{\"content\":\"%0980d\"}}\n", 0
+    }
+  }' >"$transcript"
+  title Steady >>"$transcript"
+  cat >"$case_dir/bin/jq" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" != *--argjson* ]] || sleep 1.1
+exec "$(command -v jq)" "\$@"
+EOF
+  chmod +x "$case_dir/bin/jq"
+  input=$(input_for "$transcript")
+  for runs in 1 2; do
+    plain=$(render "$input")
+    assert_contains "$plain" "Steady"
+    assert_contains "$plain" "\$1.50"
+    [[ "$plain" != *turns* ]] || fail "status line showed an incomplete count: $plain"
+    state=$(echo "$case_dir"/cache/claude-status-line/transcript-v2-*)
+    offset=$(sed -n 3p "$state")
+    [[ "$offset" -gt $((4000000 * runs)) && "$offset" -le $((4194304 * runs)) ]] ||
+      fail "run $runs of a big session ended at $offset"
+    assert_equal "a step ends behind a line" "}" "$(head -c "$offset" "$transcript" | tail -c 2 | tr -d '\n')"
+  done
+  assert_contains "$(render "$input")" "9216 turns"
+  # Only a line that is still being written is left: that is the end, too.
+  { prompt more && printf '{"type":"user"'; } >>"$transcript"
+  assert_contains "$(render "$input")" "9217 turns"
+
+  # Steps that end right behind a line, and a line that is longer than a step.
+  new_case borders
+  transcript="$case_dir/t.jsonl"
+  { long_prompt 4194304 && long_prompt 4194304 && long_prompt 4194304; } >"$transcript"
+  assert_equal "fixture: each line fills one step" 12582912 "$(wc -c <"$transcript" | tr -d '[:space:]')"
+  { long_prompt 9000000 && prompt last; } >>"$transcript"
+  input=$(input_for "$transcript")
+  for runs in 1 2 3 4 5 6; do plain=$(render "$input"); done
+  assert_contains "$plain" "5 turns"
+  { long_prompt 9000000 && prompt last; } >"$transcript"
+  for runs in 1 2 3; do plain=$(render "$input"); done
+  assert_contains "$plain" "2 turns"
+}
+
+check_transcript_lines() {
+  local transcript input plain number signature state
+
+  # Lines of an unknown shape, and a last line that is still being written.
+  new_case lines
+  transcript="$case_dir/t.jsonl"
+  {
+    title Older
+    prompt zero
+    printf '%s\n' 5 '"text"' '[]' null 'not json' '{"type":"user","message":"text"}'
+    prompt one
+    printf '{"type":"user","message":{"content":[{"type":"tool_result"}]}}\n'
+    prompt '<command-name>/x'
+    prompt '<local-command-stdout>'
+    title Named
+    printf '{"type":"custom-title","customTitle":null}\n'
+    printf '{"type":"user"'
+  } >"$transcript"
+  input=$(input_for "$transcript")
+  assert_equal "odd lines" "ci-host | $case_dir | ⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 2 turns" "$(render "$input")"
+  printf ',"message":{"content":"two"}}\n' >>"$transcript"
+  assert_contains "$(render "$input")" "⚡Named | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 3 turns"
+
+  # A title keeps its backslashes, however often it is saved, and brings no
+  # control characters to the terminal.
+  new_case titles
+  transcript="$case_dir/t.jsonl"
+  title 'a\\nb\\c\u001b]0;x\u0007\u009b\ttab' >"$transcript"
+  input=$(input_for "$transcript")
+  for number in 1 2 3; do
+    prompt "$number" >>"$transcript"
+    plain=$(render "$input")
+  done
+  assert_equal "title" "ci-host | $case_dir | ⚡a\\nb\\c ]0;x   tab | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 3 turns" "$plain"
+
+  # The state of version 1.0.4 goes on. Its count is a made-up one, so that a
+  # new count from the start would show. The device number does not matter.
+  new_case older
+  transcript="$case_dir/t.jsonl"
+  prompt "a prompt that is long enough for a signature of its first and last bytes" >"$transcript"
+  input=$(input_for "$transcript")
+  render "$input" >/dev/null
+  state=$(echo "$case_dir"/cache/claude-status-line/transcript-v2-*)
+  signature=$(sed -n 6p "$state")
+  # The device can get another number with a reboot, so only the inode counts.
+  assert_equal "identity of a session" "$(find "$transcript" -exec ls -i {} + | awk '{ print $1 }')" "$(sed -n '1s/:.*//p' "$state")"
+  number=$(wc -c <"$transcript" | tr -d '[:space:]')
+  printf '%s\n' "99:$(sed -n 1p "$state"):$number" "$transcript" 41 Older \
+    "99:$(sed -n 2p "$state")" "$number" 41 Older "$signature" >"${state/-v2-/-v1-}"
+  rm "$state"
+  assert_contains "$(render "$input")" "⚡Older | 🤖 opus-5 | 🧠 42% | 💰 \$1.50 | 💬 41 turns"
+  prompt more >>"$transcript"
+  assert_contains "$(render "$input")" "42 turns"
+  [[ -e "$state" ]] || fail "status line did not save the older state in its own form"
+
+  # Rewritten in place while it is read: the count of the old text must not stay.
+  new_case rewritten
+  transcript="$case_dir/t.jsonl"
+  { prompt one && prompt two && prompt 3; } >"$transcript"
+  { prompt one && printf '{"type":"none","message":{"content":"two"}}\n' && prompt 3; } >"$case_dir/other"
+  cat >"$case_dir/bin/tail" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1 \$2" == "-c +1" && -e "$case_dir/other" ]]; then
+  "$(command -v tail)" "\$@"
+  # File times are compared in seconds.
+  [[ -e "$case_dir/first" ]] && sleep 1.1 && cat "$case_dir/other" >"$transcript" && rm "$case_dir/other"
+  : >"$case_dir/first"
+  exit
+fi
+exec "$(command -v tail)" "\$@"
+EOF
+  chmod +x "$case_dir/bin/tail"
+  input=$(input_for "$transcript")
+  render "$input" >/dev/null
+  [[ ! -e "$case_dir/other" ]] || fail "fixture: the transcript was not rewritten"
+  assert_contains "$(render "$input")" "2 turns"
+}
+
+# A line is taken out after it was counted, and others follow: the text before the
+# new end is another one than the text that was counted.
+check_transcript_race() {
+  local transcript input
+  new_case race
+  transcript="$case_dir/t.jsonl"
+  { prompt "a prompt that is long enough for the signature of the first bytes" && prompt withdrawn && prompt three; } >"$transcript"
+  cat >"$case_dir/bin/jq" <<EOF
+#!/usr/bin/env bash
+"$(command -v jq)" "\$@" || exit
+if [[ "\$*" == *--argjson* && ! -e "$case_dir/done" ]]; then
+  { grep -v withdrawn "$transcript" && printf '{"type":"assistant","message":{"content":"%080d"}}\n' 0; } >"$case_dir/done"
+  cat "$case_dir/done" >"$transcript"
+fi
+EOF
+  chmod +x "$case_dir/bin/jq"
+  input=$(input_for "$transcript")
+  render "$input" >/dev/null
+  [[ -e "$case_dir/done" ]] || fail "fixture: the transcript was not changed"
+  printf '{"type":"none"}\n' >>"$transcript"
+  assert_contains "$(render "$input")" "2 turns"
+}
+
+check_session_fields() {
+  local input id short
+
+  new_case fields
+  while read -r id short; do
+    input=$(input_for "" ".model.id = \"$id\"")
+    assert_equal "model $id" "ci-host | $case_dir | 🤖 $short | 🧠 42% | 💰 \$1.50" "$(render "$input")"
+  done <<'EOF'
+claude-opus-5-6 opus-5.6
+claude-opus-5-6[1m] opus-5.6[1m]
+claude-sonnet-4-5-20250929 sonnet-4.5
+claude-sonnet-4-5-20250929[1m] sonnet-4.5[1m]
+claude-3-5-sonnet-20241022 sonnet-3.5
+claude-opus-5 opus-5
+EOF
+
+  # The session decides about fast mode, the settings only when it says nothing.
+  printf '{"fastMode":true}\n' >"$case_dir/home/.claude/settings.json"
+  [[ "$(render "$(input_for "")")" == *↯fast* ]] || fail "fast mode of the settings is missing"
+  [[ "$(render "$(input_for "" '.fast_mode = false')")" != *↯fast* ]] || fail "the session's fast mode is off"
+  printf '{"fastMode":false}\n' >"$case_dir/home/.claude/settings.local.json"
+  [[ "$(render "$(input_for "")")" != *↯fast* ]] || fail "local settings do not win"
+  [[ "$(render "$(input_for "" '.fast_mode = true')")" == *↯fast* ]] || fail "the session's fast mode is on"
+
+  # Only the home folder itself is shortened, not its neighbour.
+  assert_contains "$(render "$(input_for "" ".workspace.current_dir = \"$case_dir/home\"")")" "| ~ |"
+  assert_contains "$(render "$(input_for "" ".workspace.current_dir = \"$case_dir/home2\"")")" "| $case_dir/home2 |"
+  assert_contains "$(render "$(input_for "" '.workspace.current_dir = "/a\\nb\u001b[2J"')")" '| /a\nb[2J |'
+}
+
+# Colours, and costs that Claude Code did not give.
+check_values() {
+  local input value colour line model cost
+
+  new_case values
+  coloured() {
+    printf '%s' "$1" | HOME="$case_dir/home" HOSTNAME=host.example.org XDG_CACHE_HOME="$case_dir/cache" \
+      bash "$root/plugins/status-line/scripts/status-line.sh"
+  }
+  while read -r value colour; do
+    line=$(coloured "$(input_for "" ".context_window.used_percentage = $value | .workspace.current_dir = \"/n\"")")
+    assert_equal "colours at $value%" \
+      "$(printf '\033[1;36mhost\033[0m | \033[0;32m/n\033[1;32m\033[0m | \033[0;35m🤖 opus-5\033[0m | \033[%sm🧠 %s%%\033[0m | \033[0;33m💰 %s\033[0m' "$colour" "$value" "\$1.50")" "$line"
+  done <<'EOF'
+32 0;32
+33 0;33
+65 0;33
+66 38;5;208
+84 38;5;208
+85 0;31
+EOF
+  assert_equal "context not known yet" "ci-host | /n | 🤖 opus-5 | 💰 \$1.50" \
+    "$(render "$(input_for "" '.context_window.used_percentage = null | .cwd = "/n" | del(.workspace)')")"
+
+  while read -r model cost; do
+    input=$(input_for "" ".model.id = \"$model\" | .cost = {} | .context_window += {
+      total_input_tokens: 100000, total_output_tokens: 20000,
+      current_usage: {cache_creation_input_tokens: 1000, cache_read_input_tokens: 100000}}")
+    assert_contains "$(render "$input") |" "| 💰 \$$cost |"
+  done <<'EOF'
+claude-opus-5 3.17
+claude-sonnet-5-6 0.63
+claude-haiku-5-5 0.17
+EOF
+  assert_equal "nothing used yet" "ci-host | $case_dir | 🤖 opus-5 | 🧠 42%" "$(render "$(input_for "" '.cost = {total_cost_usd: 0}')")"
+}
+
+# The command that the setup skill writes into the settings has to start this
+# plugin, from the record of the user and not from another one.
+check_setup_command() {
+  local plugin="$root/plugins/status-line" key command
+  new_case setup
+  key="status-line@$(jq -r .name "$root/.claude-plugin/marketplace.json")"
+  command=$(sed -n '/"statusLine": {/,/^ *}/p' "$plugin/skills/status-line-setup/SKILL.md" |
+    sed '1s/^/{/; $s/$/}/' | jq -r .statusLine.command)
+  mkdir -p "$case_dir/home/.claude/plugins"
+  # shellcheck disable=SC2016 # $key and $path are jq variables.
+  jq -n --arg key "$key" --arg path "$plugin" '{plugins: {($key): [
+    {scope: "project", installPath: "/other"}, {scope: "user", installPath: $path}]}}' \
+    >"$case_dir/home/.claude/plugins/installed_plugins.json"
+  assert_contains "$(input_for "" | HOME="$case_dir/home" HOSTNAME=ci-host XDG_CACHE_HOME="$case_dir/cache" sh -c "$command")" "opus-5"
+  # Without a folder in the record nothing may run from the current project.
+  mkdir -p "$case_dir/null/scripts"
+  echo 'echo project' >"$case_dir/null/scripts/status-line.sh"
+  jq -n --arg key "$key" '{plugins: {($key): [{scope: "user"}]}}' >"$case_dir/home/.claude/plugins/installed_plugins.json"
+  assert_equal "a record without a folder" "" "$(cd "$case_dir" && HOME="$case_dir/home" sh -c "$command" </dev/null 2>/dev/null)"
+  [[ -f "$plugin/$(jq -r '.skills[0]' "$plugin/.claude-plugin/plugin.json")/status-line-setup/SKILL.md" ]] ||
+    fail "the plugin manifest names no folder with the setup skill"
+}
+
+check_git_part() {
+  local repo input head index cache
+  new_case git
+  repo="$case_dir/repo"
+  git init -q --template='' --initial-branch=topic "$repo"
+  input=$(input_for "" ".workspace.current_dir = \"$repo\"")
+  g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null "$@"; }
+  assert_contains "$(render "$input")" "$repo (topic) |"
+  printf 'a\n' >"$repo/file"
+  assert_contains "$(render "$input")" "(topic %)"
+  printf 'x\n' >"$repo/clean"
+  g add file clean
+  assert_contains "$(render "$input")" "(topic +)"
+  g commit -q -m one
+  printf 'b\n' >"$repo/file"
+  assert_contains "$(render "$input")" "(topic *)"
+  g add file
+  printf 'c\n' >"$repo/file"
+  : >"$repo/new"
+  assert_contains "$(render "$input")" "(topic +*%)"
+  rm "$repo/new"
+
+  # The user's own git commands must not meet our lock, nor a changed index.
+  touch -t 202001010000 "$repo/clean"
+  index=$(cksum <"$repo/.git/index")
+  render "$input" >/dev/null
+  assert_equal "index of the repository" "$index" "$(cksum <"$repo/.git/index")"
+
+  # One result is used again for two seconds, for its own folder only.
+  g checkout -q -b later
+  render "$input" >/dev/null
+  case_keep_git=1
+  cache=$(grep -l -x -F "$repo" "$case_dir"/cache/claude-status-line/git-v1-*)
+  g checkout -q topic
+  { date +%s && tail -n +2 "$cache"; } >"$case_dir/entry" && cat "$case_dir/entry" >"$cache"
+  assert_contains "$(render "$input")" "(later "
+  assert_equal "another folder" "ci-host | $case_dir/bin | 🤖 opus-5 | 🧠 42% | 💰 \$1.50" \
+    "$(render "$(input_for "" ".workspace.current_dir = \"$case_dir/bin\"")")"
+  { echo $(($(date +%s) - 4)) && tail -n +2 "$cache"; } >"$case_dir/entry" && cat "$case_dir/entry" >"$cache"
+  assert_contains "$(render "$input")" "(topic "
+  case_keep_git=""
+  assert_equal "mode of the cache folder" drwx------ "$(find "$case_dir/cache/claude-status-line" -prune -exec ls -ld {} + | cut -c1-10)"
+  assert_equal "mode of a cache file" -rw------- "$(find "$cache" -exec ls -l {} + | cut -c1-10)"
+  [[ "$(ls "$case_dir/cache/claude-status-line")" != *.tmp.* ]] || fail "status line left a temporary file"
+
+  # A conflict is work in the folder, not a clean branch.
+  g commit -q -a -m two
+  g checkout -q -b other HEAD~1
+  printf 'd\n' >"$repo/file"
+  g commit -q -a -m three
+  ! g merge -q topic >/dev/null 2>&1 || fail "fixture: the merge has no conflict"
+  assert_contains "$(render "$input")" "(other *)"
+  g merge --abort
+  head=$(g rev-parse --short HEAD)
+  g checkout -q --detach
+  assert_contains "$(render "$input")" "($head) |"
+
+  # A slow repository costs its flags and not the whole line.
+  if command -v timeout >/dev/null 2>&1; then
+    cat >"$case_dir/bin/git" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" != *status* ]] || exec sleep 20
+exec "$(command -v git)" "\$@"
+EOF
+    chmod +x "$case_dir/bin/git"
+    assert_equal "slow repository" "ci-host | $repo ($head ?) | 🤖 opus-5 | 🧠 42% | 💰 \$1.50" "$(render "$input")"
+  fi
+}
+
+check_cache_cleaning() {
+  local cache transcript name
+  new_case cleaning
+  case_keep_git=1
+  cache="$case_dir/cache/claude-status-line"
+  mkdir -p "$cache"
+  for name in git-v1-1 git-v1-1.tmp.aaaaaa transcript-v2-1.tmp.aaaaaa transcript-v1-1 transcript-v2-1 other; do
+    : >"$cache/$name-old"
+    touch -t 202001010000 "$cache/$name-old"
+    : >"$cache/$name-new"
+  done
+  mkdir "$cache/folder"
+  : >"$cache/folder/git-v1-1"
+  touch -t 202001010000 "$cache/folder/git-v1-1"
+  touch -t "$(date -d "@$(($(date +%s) - 259200))" +%Y%m%d%H%M 2>/dev/null || date -v-3d +%Y%m%d%H%M)" "$cache/transcript-v2-1-new"
+  transcript="$case_dir/t.jsonl"
+  prompt one >"$transcript"
+  render "$(input_for "$transcript")" >/dev/null
+  assert_equal "cache after cleaning" \
+    "git-v1-1-new git-v1-1.tmp.aaaaaa-new other-new other-old transcript-v1-1-new transcript-v2-1-new transcript-v2-1.tmp.aaaaaa-new" \
+    "$(cd "$cache" && [[ -e folder/git-v1-1 ]] && printf '%s\n' *-old *-new | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 }
 
 if [[ "${1:-}" == --fixture-child ]]; then
@@ -431,6 +806,14 @@ if [[ "${1:-}" == --fixture-child ]]; then
   check_manifests
   check_installer
   check_status_line
+  check_transcript_steps
+  check_transcript_lines
+  check_transcript_race
+  check_session_fields
+  check_values
+  check_setup_command
+  check_git_part
+  check_cache_cleaning
   printf 'claude-plugins-test: ok\n'
   exit
 fi

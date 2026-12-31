@@ -1,6 +1,6 @@
 {
   "name": "status-line",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "A rich status line for Claude Code showing host, directory, git branch, session name, model, context usage, cost, and turn count.",
   "author": {
     "name": "Chris Graf",
