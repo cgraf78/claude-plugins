@@ -3,6 +3,8 @@
 # Format: hostname | path (branch flags) | ⚡session | 🤖 model | 🧠 ctx% | 💰 $cost | 💬 N turns
 
 set -o pipefail
+# Time since the start, for the limits below; the caller's value could be inherited.
+SECONDS=0
 
 export LC_NUMERIC=C
 input=$(cat)
@@ -32,9 +34,20 @@ _status_cache_key() {
   [ -n "$REPLY" ]
 }
 
+# Remove what no session uses any more, and what runs left that were stopped in
+# the middle. A file that is being written now is younger than a day.
+_status_cache_clean() {
+  find "$status_cache_root/" -maxdepth 1 -type f \( \
+    \( \( -name '*.tmp.*' -o -name 'git-v1-*' \) -mmin +1440 \) -o \
+    \( -name 'transcript-v*' -mmin +43200 \) \) -exec rm -f {} + 2>/dev/null || true
+}
+
 _status_cache_write() {
   local file="$1" tmp old_umask
   shift
+
+  # Only a new folder or session makes the cache grow.
+  [ -e "$file" ] || _status_cache_clean
 
   old_umask=$(umask)
   umask 077
@@ -86,104 +99,194 @@ _status_transcript_signature() {
   REPLY="$first_signature:$boundary_signature"
 }
 
-_status_transcript_ends_with_newline() {
-  local file="$1" size="$2" last
-
-  [ "$size" -gt 0 ] || return 0
-  last=$(
-    tail -c 1 "$file" 2>/dev/null
-    printf x
-  ) || return 1
-  [ "$last" = $'\nx' ]
-}
-
+# Set REPLY to "inode:size:mtime:ctime". Change time catches rewrites of the same
+# size even when a writer restores mtime. The device number stays out: it can
+# change with a reboot, and a big transcript would have to be read again.
 _status_transcript_metadata() {
-  local file="$1" stat_value stat_rest size_value identity
-
-  REPLY=""
-  STATUS_TRANSCRIPT_SIZE=""
-  STATUS_TRANSCRIPT_IDENTITY=""
-  # Change time catches same-inode, same-size rewrites even when a writer
-  # restores mtime. GNU and BSD stat expose it as %Z and %c respectively.
-  if stat_value=$(stat -L -c '%d:%i:%s:%Y:%Z' "$file" 2>/dev/null); then
-    :
-  elif stat_value=$(stat -L -f '%d:%i:%z:%m:%c' "$file" 2>/dev/null); then
-    :
-  else
-    stat_value=""
-  fi
-  size_value=$(wc -c <"$file" 2>/dev/null) || size_value=""
-  size_value="${size_value//[[:space:]]/}"
-  STATUS_TRANSCRIPT_SIZE=$size_value
-  case "$stat_value:$size_value" in
-    *[!0-9:]* | :* | *:) return 1 ;;
+  REPLY=$(stat -L -c '%i:%s:%Y:%Z' "$1" 2>/dev/null) ||
+    REPLY=$(stat -L -f '%i:%z:%m:%c' "$1" 2>/dev/null) || REPLY=""
+  case "$REPLY" in
+    '' | *[!0-9:]*) return 1 ;;
   esac
-
-  identity=${stat_value%%:*}
-  stat_rest=${stat_value#*:}
-  identity="$identity:${stat_rest%%:*}"
-  STATUS_TRANSCRIPT_IDENTITY=$identity
-  REPLY="$stat_value:$size_value"
 }
 
+# Read transcript lines and print "turns<TAB>title", going on from $1 and $2. A
+# line of an unknown shape counts for nothing.
 _status_transcript_reduce() {
-  local turns="$1" title="$2"
-  shift 2
-
-  jq -Rrn --argjson turns "$turns" --arg title "$title" '
-    reduce (inputs | fromjson?) as $entry (
+  jq -Rrn --argjson turns "$1" --arg title "$2" '
+    reduce (inputs | fromjson? | objects) as $entry (
       {turns: $turns, title: $title};
+      (($entry.message | objects | .content) // null) as $content |
       if ($entry.type == "user" and
-          ($entry.message.content | type) == "string" and
-          ($entry.message.content | startswith("<local-command") | not) and
-          ($entry.message.content | startswith("<command-name>") | not)) then
+          ($content | type) == "string" and
+          ($content | startswith("<local-command") | not) and
+          ($content | startswith("<command-name>") | not)) then
         .turns += 1
-      elif $entry.type == "custom-title" then
-        .title = ($entry.customTitle // "")
+      elif $entry.type == "custom-title" and ($entry.customTitle | type) == "string" then
+        .title = $entry.customTitle
       else
         .
       end
     )
-    | [.turns, (.title | gsub("[\\t\\r\\n]"; " "))]
-    | @tsv
-  ' "$@" 2>/dev/null
+    # No control characters: a title must not reach the terminal as a command.
+    | (.title | explode | map(if . < 32 or (. >= 127 and . < 160) then 32 else . end)
+        | implode) as $title
+    | "\(.turns)\t\($title)"
+  ' 2>/dev/null
 }
 
-_status_transcript_summary() {
-  local transcript="$1" offset="$2" count="$3" turns="$4" title="$5"
-  local head_status drain_status
-  local -a range_status
+# Print $3 bytes of a transcript from offset $2 on. `tail` ends early when `head`
+# has enough, so callers check what they got and not the status.
+_status_transcript_range() {
+  tail -c "+$(($2 + 1))" "$1" 2>/dev/null | head -c "$3"
+}
 
-  if [ "$offset" -eq 0 ]; then
-    _status_transcript_reduce 0 "" "$transcript"
-    return
-  fi
+# What is known about a transcript: the turns and the title in the bytes before
+# transcript_offset, which always stands right behind a line. The signature tells
+# whether these bytes are still the same.
+_status_transcript_reset() {
+  transcript_offset=0
+  transcript_turns=0
+  transcript_title=""
+  transcript_signature=0:0:0:0
+}
 
-  # Emit the captured range, then drain concurrent growth so tail reaches EOF.
-  tail -c "+$((offset + 1))" "$transcript" 2>/dev/null |
+# Load the state of transcript $1 from $2, or from $3, the file of version 1.0.4
+# and before: reading a session of some gigabytes again would take many runs.
+_status_transcript_load() {
+  local transcript="$1" file="$2" old_file="$3" meta="" cached_path="" inode _shown
+
+  _status_transcript_reset
+  if [ -r "$file" ]; then
     {
-      head -c "$count"
-      head_status=$?
-      cat >/dev/null
-      drain_status=$?
-      [ "$head_status" -eq 0 ] && [ "$drain_status" -eq 0 ]
-    } |
-    _status_transcript_reduce "$turns" "$title"
-  range_status=("${PIPESTATUS[@]}")
-  [ "${range_status[0]}" -eq 0 ] && [ "${range_status[1]}" -eq 0 ] &&
-    [ "${range_status[2]}" -eq 0 ]
+      IFS= read -r meta
+      IFS= read -r cached_path
+      IFS= read -r transcript_offset
+      IFS= read -r transcript_turns
+      IFS= read -r transcript_title
+      IFS= read -r transcript_signature
+    } <"$file"
+  elif [ -r "$old_file" ]; then
+    {
+      IFS= read -r meta
+      IFS= read -r cached_path
+      IFS= read -r _shown
+      IFS= read -r _shown
+      IFS= read -r _shown
+      IFS= read -r transcript_offset
+      IFS= read -r transcript_turns
+      IFS= read -r transcript_title
+      IFS= read -r transcript_signature
+    } <"$old_file"
+    # It began with the device number and ended with the size once more.
+    meta=${meta#*:}
+    meta=${meta%:*}
+  fi
+  inode=${meta%%:*}
+  case "$transcript_offset:$transcript_turns" in
+    *[!0-9:]* | :* | *:) inode="" ;;
+  esac
+  if [ -z "$inode" ] || [ "$cached_path" != "$transcript" ] ||
+    [ "$inode" != "${transcript_meta%%:*}" ] ||
+    [ "$transcript_offset" -gt "$transcript_size" ] ||
+    # Nothing was added, but the file was written: it can be another text.
+    { [ "$transcript_offset" -eq "$transcript_size" ] && [ "$meta" != "$transcript_meta" ]; } ||
+    ! _status_transcript_signature "$transcript" "$transcript_offset" ||
+    [ "$REPLY" != "$transcript_signature" ]; then
+    _status_transcript_reset
+  fi
+}
+
+# Read one step of at most $2 bytes, up to the end of its last line. Returns 0
+# when the state went on, 1 when the step holds no whole line, 2 when the file was
+# replaced meanwhile or could not be read.
+_status_transcript_step() {
+  local transcript="$1" count="$2" half end summary turns signature size step_end step_signature
+
+  step_end=$((transcript_offset + count))
+  _status_transcript_signature "$transcript" "$step_end" || return 2
+  step_signature=$REPLY
+
+  # The mark keeps the last line apart: without it a step that ends right behind
+  # a line would look like one that ends in the middle of it.
+  half=$({
+    _status_transcript_range "$transcript" "$transcript_offset" "$count"
+    printf x
+  } | tail -n 1 | wc -c)
+  half=$((half - 1))
+  [ "$half" -lt "$count" ] || return 1
+  count=$((count - half))
+  end=$((transcript_offset + count))
+
+  summary=$(_status_transcript_range "$transcript" "$transcript_offset" "$count" |
+    _status_transcript_reduce "$transcript_turns" "$transcript_title")
+  turns=${summary%%$'\t'*}
+  case "$turns" in
+    '' | *[!0-9]*) return 2 ;;
+  esac
+  _status_transcript_signature "$transcript" "$end" || return 2
+  signature=$REPLY
+
+  # Growth does no harm, but a file that was replaced or rewritten while it was
+  # read must not give its signature to the count of the old text.
+  _status_transcript_metadata "$transcript" || return 2
+  size=${REPLY#*:}
+  [ "${REPLY%%:*}" = "${transcript_meta%%:*}" ] && [ "${size%%:*}" -ge "$end" ] || return 2
+  _status_transcript_signature "$transcript" "$transcript_offset" || return 2
+  [ "$REPLY" = "$transcript_signature" ] || return 2
+  _status_transcript_signature "$transcript" "$step_end" || return 2
+  [ "$REPLY" = "$step_signature" ] || return 2
+
+  transcript_offset=$end
+  transcript_turns=$turns
+  transcript_title=${summary#*$'\t'}
+  transcript_signature=$signature
+}
+
+# Go on to the size that the transcript had at the start. Returns 1 when that is
+# still ahead. Every step is saved at once: a caller can stop this script at any
+# time, and one that only saved at the end would never finish a big transcript.
+_status_transcript_advance() {
+  local transcript="$1" file="$2" step=4194304 count rc last
+
+  while [ "$transcript_offset" -lt "$transcript_size" ]; do
+    count=$((transcript_size - transcript_offset))
+    last=1
+    if [ "$count" -gt "$step" ]; then
+      count=$step
+      last=0
+    fi
+    rc=0
+    _status_transcript_step "$transcript" "$count" || rc=$?
+    case "$rc" in
+      0)
+        [ -z "$file" ] || _status_cache_write "$file" "$transcript_meta" "$transcript" \
+          "$transcript_offset" "$transcript_turns" "$transcript_title" "$transcript_signature" || true
+        # What the last step leaves is a line that is still being written.
+        [ "$last" -eq 0 ] || return 0
+        [ "$SECONDS" -lt 1 ] || return 1
+        [ "$step" -ge 16777216 ] || step=$((step * 2))
+        ;;
+      1)
+        [ "$last" -eq 0 ] || return 0
+        # A longer line than the step: whatever the clock says, or no run would pass it.
+        step=$((step * 2))
+        ;;
+      *) return 1 ;;
+    esac
+  done
 }
 
 # ANSI colors
-BOLD_CYAN='\033[1;36m'
-GREEN='\033[0;32m'
-BRIGHT_GREEN='\033[1;32m'
-YELLOW='\033[0;33m'
-ORANGE='\033[38;5;208m'
-MAGENTA='\033[0;35m'
-RED='\033[0;31m'
-FAST_ORANGE='\033[38;2;255;120;20m'
-RESET='\033[0m'
+BOLD_CYAN=$'\033[1;36m'
+GREEN=$'\033[0;32m'
+BRIGHT_GREEN=$'\033[1;32m'
+YELLOW=$'\033[0;33m'
+ORANGE=$'\033[38;5;208m'
+MAGENTA=$'\033[0;35m'
+RED=$'\033[0;31m'
+FAST_ORANGE=$'\033[38;2;255;120;20m'
+RESET=$'\033[0m'
 SEP=' | '
 
 # Extract values (single jq call)
@@ -193,12 +296,14 @@ SEP=' | '
   read -r used
   read -r total_cost
   read -r transcript
+  read -r fast_mode
 } < <(printf '%s' "$input" | jq -r '
     .workspace.current_dir // .cwd // "",
     .model.id // "",
     .context_window.used_percentage // "",
     .cost.total_cost_usd // "",
-    .transcript_path // ""
+    .transcript_path // "",
+    (.fast_mode | if . == null then "" else tostring end)
 ')
 
 # Short model name (strip claude- prefix and date suffix)
@@ -206,24 +311,23 @@ model=""
 if [ -n "$model_id" ]; then
   model=$(echo "$model_id" | sed -E '
         s/^claude-//
-        s/-[0-9]{8}$//
+        s/-[0-9]{8}(\[[^]]*\])?$/\1/
         s/^([0-9]+)-([0-9]+)-(.+)$/\3-\1.\2/
         s/^([0-9]+)-([^0-9].*)$/\2-\1/
-        s/^([^0-9].*)-([0-9]+)-([0-9]+)$/\1-\2.\3/
+        s/^([^0-9].*)-([0-9]+)-([0-9]+)(\[[^]]*\])?$/\1-\2.\3\4/
     ')
 fi
 
-# Fast mode follows Claude's settings precedence: machine-local settings may
-# override synced global settings without making the plugin depend on dotfiles.
-fast_mode=false
-for cfg in "$HOME/.claude/settings.local.json" "$HOME/.claude/settings.json"; do
-  [ -f "$cfg" ] || continue
-  value=$(jq -r 'if has("fastMode") then .fastMode else empty end' "$cfg" 2>/dev/null)
-  if [ -n "$value" ]; then
-    fast_mode="$value"
-    break
-  fi
-done
+# Older versions of Claude Code do not say whether the session is in fast mode. Then
+# it follows Claude's settings precedence: machine-local settings may override
+# synced global settings without making the plugin depend on dotfiles.
+if [ -z "$fast_mode" ]; then
+  for cfg in "$HOME/.claude/settings.local.json" "$HOME/.claude/settings.json"; do
+    [ -f "$cfg" ] || continue
+    fast_mode=$(jq -r 'if has("fastMode") then .fastMode else empty end' "$cfg" 2>/dev/null)
+    [ -z "$fast_mode" ] || break
+  done
+fi
 
 # Hostname (bash builtin, no fork)
 host="${HOSTNAME%%.*}"
@@ -231,7 +335,11 @@ host="${HOSTNAME%%.*}"
 # Directory (replace $HOME with ~)
 dir="?"
 if [ -n "$cwd" ]; then
-  dir="${cwd/#$HOME/\~}"
+  case "$cwd" in
+    "$HOME" | "$HOME"/*) dir="~${cwd#"$HOME"}" ;;
+    *) dir="$cwd" ;;
+  esac
+  dir="${dir//[[:cntrl:]]/}"
 fi
 
 # Git branch + dirty flags
@@ -266,12 +374,24 @@ if [ -n "$cwd" ] && command -v git >/dev/null 2>&1; then
     branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null ||
       git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
     if [ -n "$branch" ]; then
-      flags=$(git -C "$cwd" --no-optional-locks status --porcelain 2>/dev/null | awk '
-            /^[MADRC]/  { staged=1 }
-            /^.[MDRC]/  { unstaged=1 }
+      # Without a limit a slow repository would hold up the whole line.
+      git_limit=()
+      if command -v timeout >/dev/null 2>&1; then
+        git_limit=(timeout 1)
+      elif command -v gtimeout >/dev/null 2>&1; then
+        git_limit=(gtimeout 1)
+      fi
+      flags=$("${git_limit[@]}" git -C "$cwd" --no-optional-locks status --porcelain 2>/dev/null | awk '
+            /^(U.|.U|AA|DD)/ { unstaged=1; next }
+            /^[MADRCT]/ { staged=1 }
+            /^.[MDRCT]/ { unstaged=1 }
             /^\?\?/     { untracked=1 }
             END { if(staged) printf "+"; if(unstaged) printf "*"; if(untracked) printf "%%" }
         ')
+      # The second status is the one of busybox.
+      case $? in
+        124 | 143) flags="?" ;;
+      esac
       [ -n "$flags" ] && flags=" $flags"
       branch_part=" (${branch}${flags})"
     fi
@@ -329,111 +449,28 @@ else
   fi
 fi
 
-# Transcript: turn count + session name (single pass)
+# Transcript: turn count + session name
 turn_count=""
 session_name=""
-if [ -n "$transcript" ] && [ -f "$transcript" ]; then
-  transcript_cache_hit=0
-  transcript_cache_file=""
-  transcript_meta=""
-  transcript_identity=""
-  _status_transcript_metadata "$transcript" || true
+if [ -n "$transcript" ] && [ -f "$transcript" ] && _status_transcript_metadata "$transcript"; then
   transcript_meta=$REPLY
-  transcript_size=${STATUS_TRANSCRIPT_SIZE:-0}
-  transcript_identity=$STATUS_TRANSCRIPT_IDENTITY
-
-  if [ -n "$transcript_meta" ] && _status_cache_prepare &&
-    _status_cache_key "transcript:$transcript"; then
-    # Reuse the original key so the richer append state replaces the old
-    # four-line cache in place instead of leaving one orphan per transcript.
-    transcript_cache_file="$status_cache_root/transcript-v1-$REPLY"
-    if [ -r "$transcript_cache_file" ]; then
-      {
-        IFS= read -r transcript_cached_meta || transcript_cached_meta=""
-        IFS= read -r transcript_cached_path || transcript_cached_path=""
-        IFS= read -r transcript_cached_turns || transcript_cached_turns=""
-        IFS= read -r transcript_cached_title || transcript_cached_title=""
-        IFS= read -r transcript_cached_identity || transcript_cached_identity=""
-        IFS= read -r transcript_cached_offset || transcript_cached_offset=""
-        IFS= read -r transcript_cached_stable_turns || transcript_cached_stable_turns=""
-        IFS= read -r transcript_cached_stable_title || transcript_cached_stable_title=""
-        IFS= read -r transcript_cached_signature || transcript_cached_signature=""
-      } <"$transcript_cache_file"
-      transcript_cached_state_valid=0
-      case "$transcript_cached_turns" in
-        '' | *[!0-9]*) ;;
-        *)
-          case "$transcript_cached_offset" in
-            '' | *[!0-9]*) ;;
-            *)
-              case "$transcript_cached_stable_turns" in
-                '' | *[!0-9]*) ;;
-                *) transcript_cached_state_valid=1 ;;
-              esac
-              ;;
-          esac
-          ;;
-      esac
-      if [ "$transcript_cached_state_valid" -eq 1 ] &&
-        [ "$transcript_cached_meta" = "$transcript_meta" ] &&
-        [ "$transcript_cached_path" = "$transcript" ] &&
-        [ "$transcript_cached_identity" = "$transcript_identity" ] &&
-        [ "$transcript_cached_offset" -le "$transcript_size" ] &&
-        _status_transcript_signature "$transcript" "$transcript_cached_offset" &&
-        [ "$REPLY" = "$transcript_cached_signature" ]; then
-        turn_count="$transcript_cached_turns"
-        session_name="$transcript_cached_title"
-        transcript_cache_hit=1
-      fi
-    fi
+  transcript_size=${transcript_meta#*:}
+  transcript_size=${transcript_size%%:*}
+  transcript_file=""
+  transcript_old_file=""
+  if _status_cache_prepare && _status_cache_key "transcript:$transcript"; then
+    transcript_file="$status_cache_root/transcript-v2-$REPLY"
+    transcript_old_file="$status_cache_root/transcript-v1-$REPLY"
   fi
-
-  if [ "$transcript_cache_hit" -eq 0 ]; then
-    transcript_scan_offset=0
-    transcript_scan_turns=0
-    transcript_scan_title=""
-    if [ "${transcript_cached_state_valid:-0}" -eq 1 ]; then
-      if [ "${transcript_cached_path:-}" = "$transcript" ] &&
-        [ "${transcript_cached_identity:-}" = "$transcript_identity" ] &&
-        [ "$transcript_cached_offset" -lt "$transcript_size" ] &&
-        _status_transcript_signature "$transcript" "$transcript_cached_offset" &&
-        [ "$REPLY" = "${transcript_cached_signature:-}" ]; then
-        transcript_scan_offset=$transcript_cached_offset
-        transcript_scan_turns=$transcript_cached_stable_turns
-        transcript_scan_title=${transcript_cached_stable_title:-}
-      fi
-    fi
-    transcript_summary=$(_status_transcript_summary "$transcript" \
-      "$transcript_scan_offset" "$((transcript_size - transcript_scan_offset))" \
-      "$transcript_scan_turns" "$transcript_scan_title") || transcript_summary=""
-    IFS=$'\t' read -r turn_count session_name <<<"$transcript_summary"
-    case "$turn_count" in
-      '' | *[!0-9]*) turn_count="" ;;
-    esac
-    if [ -n "$transcript_cache_file" ] && [ -n "$turn_count" ]; then
-      transcript_stable_offset=$transcript_scan_offset
-      transcript_stable_turns=$transcript_scan_turns
-      transcript_stable_title=$transcript_scan_title
-      if _status_transcript_ends_with_newline "$transcript" "$transcript_size"; then
-        transcript_stable_offset=$transcript_size
-        transcript_stable_turns=$turn_count
-        transcript_stable_title=$session_name
-      fi
-      if _status_transcript_signature "$transcript" "$transcript_stable_offset"; then
-        transcript_signature=$REPLY
-        transcript_final_meta=""
-        if _status_transcript_metadata "$transcript"; then
-          transcript_final_meta=$REPLY
-        fi
-        if [ "$transcript_final_meta" = "$transcript_meta" ]; then
-          _status_cache_write "$transcript_cache_file" \
-            "$transcript_meta" "$transcript" "$turn_count" "$session_name" \
-            "$transcript_identity" "$transcript_stable_offset" \
-            "$transcript_stable_turns" "$transcript_stable_title" \
-            "$transcript_signature" || true
-        fi
-      fi
-    fi
+  _status_transcript_load "$transcript" "$transcript_file" "$transcript_old_file"
+  if _status_transcript_advance "$transcript" "$transcript_file"; then
+    turn_count=$transcript_turns
+    session_name=$transcript_title
+  else
+    # The count is not complete, so it stays away. Claude Code repeats the title
+    # all the time, so the newest one is near the end.
+    session_name=$(tail -c 1048576 "$transcript" 2>/dev/null | _status_transcript_reduce 0 "")
+    session_name=${session_name#*$'\t'}
   fi
 fi
 
@@ -465,4 +502,4 @@ if [ -n "$turn_count" ] && [ "$turn_count" != "0" ]; then
   LINE="${LINE}${SEP}${MAGENTA}💬 ${turn_count} turns${RESET}"
 fi
 
-echo -e "$LINE" | tr -d '\r' | head -1
+printf '%s\n' "$LINE"

@@ -40,7 +40,7 @@ It checks:
 
 - `bash -n` and `shellcheck -x` on every `git ls-files '*.sh'` file plus
   the runner itself, so `git add` a new script before running it, or it
-  is not linted (no `-P SCRIPTDIR`);
+  is not linted;
 - marketplace and plugin-manifest consistency;
 - the installer's exact `claude plugin` calls, and its failure when
   `marketplace.json` can't be fetched;
